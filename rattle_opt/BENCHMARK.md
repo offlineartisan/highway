@@ -32,3 +32,26 @@ g++ -O3 -march=native -std=c++17 bench/bench.cpp -ldl -o /tmp/bench_highway
 | `highway_tanh_f32` | 3.012 | 0.621 | **4.85x** | 5.960e-08 | 1.678e-04 | 1760 |
 
 *Note*: For `highway_exp_f32` and `highway_exp2_f32`, the large absolute errors occur at the upper end of the range (`exp(20) ≈ 4.85e8`, `exp2(30) ≈ 1.07e9`) where 1 ULP is `32.0` / `64.0`. For `highway_tanh_f32`, the max absolute error across `[-10, 10]` is `5.96e-8` (max relative/ULP error occurs near `x = 0` from `exp(2|x|) - 1` cancellation).
+
+## C++ AVX2+FMA Backport
+
+`backport/highway_math_backport.hpp` provides a self-contained C++17 AVX2+FMA (`<immintrin.h>`) backport of the 2x-unrolled `highway_exp_f32`, `highway_exp2_f32`, and `highway_tanh_f32` kernels.
+
+> **Note**: Rattle formal proofs cover **only** `rattle_opt/src/lib.rt`, not this C++ backport.
+
+### Command
+
+From `rattle_opt/`:
+
+```bash
+g++ -O3 -march=native -std=c++17 backport/test_backport.cpp -o /tmp/test_highway_backport
+/tmp/test_highway_backport
+```
+
+### Results
+
+| Kernel | Scalar (ns/elem) | Backport (ns/elem) | Speedup | Max Abs Error | Max Rel Error | Max ULP |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `highway_exp_f32` | 2.167 | 0.256 | **8.47x** | 3.200e+01 | 1.670e-07 | 2 |
+| `highway_exp2_f32` | 2.137 | 0.241 | **8.86x** | 1.280e+02 | 1.848e-07 | 2 |
+| `highway_tanh_f32` | 2.962 | 0.395 | **7.50x** | 8.941e-08 | 1.678e-04 | 1760 |

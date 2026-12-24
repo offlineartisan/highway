@@ -1,0 +1,252 @@
+#pragma once
+
+// Self-contained C++17 AVX2+FMA backport of the 2x-unrolled `highway_exp_f32`,
+// `highway_exp2_f32`, and `highway_tanh_f32` kernels from `rattle_opt/src/lib.rt`.
+//
+// IMPORTANT: Rattle formal proofs cover ONLY `rattle_opt/src/lib.rt`, NOT this
+// C++ backport. This header is provided as a drop-in C++17 reference/backport
+// implementing the same algorithm, constants, and 2x-unrolled AVX2+FMA structure.
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <immintrin.h>
+#include <limits>
+
+namespace highway_backport {
+
+namespace detail {
+
+// Binary32 exp constants (Estrin degree-5 on [-ln(2)/2, ln(2)/2]).
+inline constexpr float INV_LN2    = 1.4426950408889634f;
+inline constexpr float LN2_F32    = 0.6931471805599453f;
+inline constexpr float NEG_LN2_HI = -0.693145751953125f;
+inline constexpr float NEG_LN2_LO = -1.428606765330187e-6f;
+inline constexpr float EXP_C0     = 0.5f;
+inline constexpr float EXP_C1     = 0.1666666716337204f;
+inline constexpr float EXP_C2     = 0.041666485369205475f;
+inline constexpr float EXP_C3     = 0.008333360776305199f;
+inline constexpr float EXP_C4     = 0.0013930435525253415f;
+inline constexpr float EXP_C5     = 0.00019852761761285365f;
+
+inline constexpr float   MAGIC_F32 = 12582912.0f;
+inline constexpr int32_t MAGIC_I32 = 0x4b400000;
+
+inline float pow2i_f32(int32_t e) {
+    uint32_t bits = static_cast<uint32_t>(e + 127) << 23;
+    float f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+inline __m256 pow2i_f32x8(__m256i e) {
+    __m256i biased = _mm256_add_epi32(e, _mm256_set1_epi32(127));
+    __m256i bits = _mm256_slli_epi32(biased, 23);
+    return _mm256_castsi256_ps(bits);
+}
+
+inline float cw_reduce_fma32(float x, float q) {
+    float t = std::fmaf(q, NEG_LN2_HI, x);
+    return std::fmaf(q, NEG_LN2_LO, t);
+}
+
+inline __m256 cw_reduce_fma_f32x8(__m256 x, __m256 q) {
+    __m256 t = _mm256_fmadd_ps(q, _mm256_set1_ps(NEG_LN2_HI), x);
+    return _mm256_fmadd_ps(q, _mm256_set1_ps(NEG_LN2_LO), t);
+}
+
+inline float exp_estrin5_fma32(float r) {
+    float r2 = r * r;
+    float r4 = r2 * r2;
+    float p01 = 1.0f + r;
+    float p23 = std::fmaf(EXP_C1, r, EXP_C0);
+    float p45 = std::fmaf(EXP_C3, r, EXP_C2);
+    float p67 = std::fmaf(EXP_C5, r, EXP_C4);
+    float p03 = std::fmaf(p23, r2, p01);
+    float p47 = std::fmaf(p67, r2, p45);
+    return std::fmaf(p47, r4, p03);
+}
+
+inline __m256 exp_estrin5_fma_f32x8(__m256 r) {
+    __m256 r2 = _mm256_mul_ps(r, r);
+    __m256 r4 = _mm256_mul_ps(r2, r2);
+    __m256 p01 = _mm256_add_ps(_mm256_set1_ps(1.0f), r);
+    __m256 p23 = _mm256_fmadd_ps(_mm256_set1_ps(EXP_C1), r, _mm256_set1_ps(EXP_C0));
+    __m256 p45 = _mm256_fmadd_ps(_mm256_set1_ps(EXP_C3), r, _mm256_set1_ps(EXP_C2));
+    __m256 p67 = _mm256_fmadd_ps(_mm256_set1_ps(EXP_C5), r, _mm256_set1_ps(EXP_C4));
+    __m256 p03 = _mm256_fmadd_ps(p23, r2, p01);
+    __m256 p47 = _mm256_fmadd_ps(p67, r2, p45);
+    return _mm256_fmadd_ps(p47, r4, p03);
+}
+
+inline float tanh_rational32(float em1) {
+    return em1 / (em1 + 2.0f);
+}
+
+inline __m256 tanh_rational_f32x8(__m256 em1) {
+    return _mm256_div_ps(em1, _mm256_add_ps(em1, _mm256_set1_ps(2.0f)));
+}
+
+inline float highway_exp_scalar(float x) {
+    if (x < -104.0f) {
+        return 0.0f;
+    }
+    if (x > 88.7f) {
+        return std::numeric_limits<float>::infinity();
+    }
+    float q = std::nearbyintf(x * INV_LN2);
+    float r = cw_reduce_fma32(x, q);
+    float p = exp_estrin5_fma32(r);
+    int32_t qi = static_cast<int32_t>(q);
+    int32_t e1 = qi >> 1;
+    int32_t e2 = qi - e1;
+    return (p * pow2i_f32(e1)) * pow2i_f32(e2);
+}
+
+inline __m256 highway_exp_f32x8(__m256 x) {
+    const __m256 lo = _mm256_set1_ps(-104.0f);
+    const __m256 hi = _mm256_set1_ps(88.7f);
+    const __m256 magic_f = _mm256_set1_ps(MAGIC_F32);
+    __m256 xc = _mm256_min_ps(_mm256_max_ps(x, lo), hi);
+    __m256 q_magic = _mm256_fmadd_ps(xc, _mm256_set1_ps(INV_LN2), magic_f);
+    __m256 q = _mm256_sub_ps(q_magic, magic_f);
+    __m256i qi = _mm256_sub_epi32(_mm256_castps_si256(q_magic), _mm256_set1_epi32(MAGIC_I32));
+    __m256 r = cw_reduce_fma_f32x8(xc, q);
+    __m256 p = exp_estrin5_fma_f32x8(r);
+    __m256i e1 = _mm256_srai_epi32(qi, 1);
+    __m256i e2 = _mm256_sub_epi32(qi, e1);
+    __m256 y = _mm256_mul_ps(_mm256_mul_ps(p, pow2i_f32x8(e1)), pow2i_f32x8(e2));
+    __m256 under = _mm256_cmp_ps(x, lo, _CMP_LT_OQ);
+    __m256 over = _mm256_cmp_ps(x, hi, _CMP_GT_OQ);
+    __m256 y0 = _mm256_blendv_ps(y, _mm256_setzero_ps(), under);
+    return _mm256_blendv_ps(y0, _mm256_set1_ps(std::numeric_limits<float>::infinity()), over);
+}
+
+inline float highway_exp2_scalar(float x) {
+    if (x < -150.0f) {
+        return 0.0f;
+    }
+    if (x >= 128.0f) {
+        return std::numeric_limits<float>::infinity();
+    }
+    float q = std::nearbyintf(x);
+    float r = (x - q) * LN2_F32;
+    float p = exp_estrin5_fma32(r);
+    int32_t qi = static_cast<int32_t>(q);
+    int32_t e1 = qi >> 1;
+    int32_t e2 = qi - e1;
+    return (p * pow2i_f32(e1)) * pow2i_f32(e2);
+}
+
+inline __m256 highway_exp2_f32x8(__m256 x) {
+    const __m256 lo = _mm256_set1_ps(-150.0f);
+    const __m256 hi = _mm256_set1_ps(128.0f);
+    const __m256 magic_f = _mm256_set1_ps(MAGIC_F32);
+    __m256 xc = _mm256_min_ps(_mm256_max_ps(x, lo), hi);
+    __m256 q_magic = _mm256_add_ps(xc, magic_f);
+    __m256 q = _mm256_sub_ps(q_magic, magic_f);
+    __m256i qi = _mm256_sub_epi32(_mm256_castps_si256(q_magic), _mm256_set1_epi32(MAGIC_I32));
+    __m256 r = _mm256_mul_ps(_mm256_sub_ps(xc, q), _mm256_set1_ps(LN2_F32));
+    __m256 p = exp_estrin5_fma_f32x8(r);
+    __m256i e1 = _mm256_srai_epi32(qi, 1);
+    __m256i e2 = _mm256_sub_epi32(qi, e1);
+    __m256 y = _mm256_mul_ps(_mm256_mul_ps(p, pow2i_f32x8(e1)), pow2i_f32x8(e2));
+    __m256 under = _mm256_cmp_ps(x, lo, _CMP_LT_OQ);
+    __m256 over = _mm256_cmp_ps(x, hi, _CMP_GE_OQ);
+    __m256 y0 = _mm256_blendv_ps(y, _mm256_setzero_ps(), under);
+    return _mm256_blendv_ps(y0, _mm256_set1_ps(std::numeric_limits<float>::infinity()), over);
+}
+
+inline float highway_tanh_scalar(float x) {
+    float ax = std::fabs(x);
+    if (ax >= 9.5f) {
+        return (x < 0.0f) ? -1.0f : 1.0f;
+    }
+    float e2 = highway_exp_scalar(ax + ax);
+    float em1 = e2 - 1.0f;
+    float t = tanh_rational32(em1);
+    return (x < 0.0f) ? -t : t;
+}
+
+inline __m256 highway_tanh_f32x8(__m256 x) {
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    __m256 ax = _mm256_andnot_ps(sign_mask, x);
+    __m256 e2 = highway_exp_f32x8(_mm256_add_ps(ax, ax));
+    __m256 em1 = _mm256_sub_ps(e2, _mm256_set1_ps(1.0f));
+    __m256 t = tanh_rational_f32x8(em1);
+    __m256 sat = _mm256_cmp_ps(ax, _mm256_set1_ps(9.5f), _CMP_GE_OQ);
+    __m256 mag = _mm256_blendv_ps(t, _mm256_set1_ps(1.0f), sat);
+    __m256 sign = _mm256_and_ps(x, sign_mask);
+    return _mm256_or_ps(mag, sign);
+}
+
+}  // namespace detail
+
+inline void highway_exp_f32(const float* __restrict__ inp,
+                            float* __restrict__ out,
+                            std::size_t n) {
+    std::size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m256 v0 = _mm256_loadu_ps(inp + i);
+        __m256 v1 = _mm256_loadu_ps(inp + i + 8);
+        __m256 y0 = detail::highway_exp_f32x8(v0);
+        __m256 y1 = detail::highway_exp_f32x8(v1);
+        _mm256_storeu_ps(out + i, y0);
+        _mm256_storeu_ps(out + i + 8, y1);
+    }
+    for (; i + 8 <= n; i += 8) {
+        __m256 v = _mm256_loadu_ps(inp + i);
+        __m256 y = detail::highway_exp_f32x8(v);
+        _mm256_storeu_ps(out + i, y);
+    }
+    for (; i < n; ++i) {
+        out[i] = detail::highway_exp_scalar(inp[i]);
+    }
+}
+
+inline void highway_exp2_f32(const float* __restrict__ inp,
+                             float* __restrict__ out,
+                             std::size_t n) {
+    std::size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m256 v0 = _mm256_loadu_ps(inp + i);
+        __m256 v1 = _mm256_loadu_ps(inp + i + 8);
+        __m256 y0 = detail::highway_exp2_f32x8(v0);
+        __m256 y1 = detail::highway_exp2_f32x8(v1);
+        _mm256_storeu_ps(out + i, y0);
+        _mm256_storeu_ps(out + i + 8, y1);
+    }
+    for (; i + 8 <= n; i += 8) {
+        __m256 v = _mm256_loadu_ps(inp + i);
+        __m256 y = detail::highway_exp2_f32x8(v);
+        _mm256_storeu_ps(out + i, y);
+    }
+    for (; i < n; ++i) {
+        out[i] = detail::highway_exp2_scalar(inp[i]);
+    }
+}
+
+inline void highway_tanh_f32(const float* __restrict__ inp,
+                             float* __restrict__ out,
+                             std::size_t n) {
+    std::size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m256 v0 = _mm256_loadu_ps(inp + i);
+        __m256 v1 = _mm256_loadu_ps(inp + i + 8);
+        __m256 y0 = detail::highway_tanh_f32x8(v0);
+        __m256 y1 = detail::highway_tanh_f32x8(v1);
+        _mm256_storeu_ps(out + i, y0);
+        _mm256_storeu_ps(out + i + 8, y1);
+    }
+    for (; i + 8 <= n; i += 8) {
+        __m256 v = _mm256_loadu_ps(inp + i);
+        __m256 y = detail::highway_tanh_f32x8(v);
+        _mm256_storeu_ps(out + i, y);
+    }
+    for (; i < n; ++i) {
+        out[i] = detail::highway_tanh_scalar(inp[i]);
+    }
+}
+
+}  // namespace highway_backport
