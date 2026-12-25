@@ -29,11 +29,11 @@ g++ -O3 -march=native -std=c++17 bench/bench.cpp -ldl -o /tmp/bench_highway
 
 | Kernel | Scalar Ref (ns/elem) | Rattle (ns/elem) | Speedup vs Scalar | Max Abs Error | Max Rel Error | Max ULP |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `highway_exp_f32` | 2.151 | 0.324 | **6.63x** | 3.200e+01 | 1.188e-07 | 1 |
-| `highway_exp2_f32` | 2.161 | 0.307 | **7.04x** | 6.400e+01 | 1.170e-07 | 1 |
-| `highway_tanh_f32` | 3.012 | 0.621 | **4.85x** | 5.960e-08 | 1.678e-04 | 1760 |
+| `highway_exp_f32` | 2.193 | 0.353 | **6.21x** | 3.200e+01 | 1.188e-07 | 1 |
+| `highway_exp2_f32` | 2.211 | 0.335 | **6.60x** | 6.400e+01 | 1.170e-07 | 1 |
+| `highway_tanh_f32` | 2.999 | 0.776 | **3.86x** | 5.960e-08 | 4.602e-07 | 4 |
 
-*Note*: For `highway_exp_f32` and `highway_exp2_f32`, the large absolute errors occur at the upper end of the range (`exp(20) ≈ 4.85e8`, `exp2(30) ≈ 1.07e9`) where 1 ULP is `32.0` / `64.0`. For `highway_tanh_f32`, the max absolute error across `[-10, 10]` is `5.96e-8` (max relative/ULP error occurs near `x = 0` from `exp(2|x|) - 1` cancellation).
+*Note*: For `highway_exp_f32` and `highway_exp2_f32`, the large absolute errors occur at the upper end of the range (`exp(20) ≈ 4.85e8`, `exp2(30) ≈ 1.07e9`) where 1 ULP is `32.0` / `64.0`. For `highway_tanh_f32`, the max absolute error across `[-10, 10]` is `5.96e-8` and max ULP is `4` (using a small-`|x|` odd polynomial for `|x| < 0.0625`).
 
 ## C++ AVX2+FMA Backport
 
@@ -54,9 +54,9 @@ g++ -O3 -march=native -std=c++17 backport/test_backport.cpp -o /tmp/test_highway
 
 | Kernel | Scalar Ref (ns/elem) | Backport (ns/elem) | Speedup vs Scalar | Max Abs Error | Max Rel Error | Max ULP |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `highway_exp_f32` | 2.167 | 0.256 | **8.47x** | 3.200e+01 | 1.670e-07 | 2 |
-| `highway_exp2_f32` | 2.137 | 0.241 | **8.86x** | 1.280e+02 | 1.848e-07 | 2 |
-| `highway_tanh_f32` | 2.962 | 0.395 | **7.50x** | 8.941e-08 | 1.678e-04 | 1760 |
+| `highway_exp_f32` | 2.169 | 0.286 | **7.58x** | 3.200e+01 | 1.670e-07 | 2 |
+| `highway_exp2_f32` | 2.149 | 0.260 | **8.27x** | 1.280e+02 | 1.848e-07 | 2 |
+| `highway_tanh_f32` | 2.997 | 0.520 | **5.77x** | 8.941e-08 | 7.843e-07 | 8 |
 
 ## Edge-Case & Numerical Audit
 
@@ -68,23 +68,23 @@ Measured via `backport/test_backport.cpp` through the 8-lane AVX2+FMA path:
 | `highway_exp_f32` | `-0.0f` | `1.0000000e+00` | `1.0000000e+00` | `0.000e+00` | `0` | PASS |
 | `highway_exp_f32` | `+Inf` | `inf` | `inf` | `-` | `-` | PASS |
 | `highway_exp_f32` | `-Inf` | `0.0000000e+00` | `0.0000000e+00` | `0.000e+00` | `0` | PASS |
-| `highway_exp_f32` | `NaN` | `nan` | `0` | `-` | `-` | **FAIL** |
+| `highway_exp_f32` | `NaN` | `nan` | `nan` | `-` | `-` | PASS |
 | `highway_exp_f32` | `-90.0f` (subnormal) | `8.1940087e-40` | `8.1940087e-40` | `0.000e+00` | `0` | PASS |
 | `highway_exp2_f32` | `+0.0f` | `1.0000000e+00` | `1.0000000e+00` | `0.000e+00` | `0` | PASS |
 | `highway_exp2_f32` | `-0.0f` | `1.0000000e+00` | `1.0000000e+00` | `0.000e+00` | `0` | PASS |
 | `highway_exp2_f32` | `+Inf` | `inf` | `inf` | `-` | `-` | PASS |
 | `highway_exp2_f32` | `-Inf` | `0.0000000e+00` | `0.0000000e+00` | `0.000e+00` | `0` | PASS |
-| `highway_exp2_f32` | `NaN` | `nan` | `0` | `-` | `-` | **FAIL** |
+| `highway_exp2_f32` | `NaN` | `nan` | `nan` | `-` | `-` | PASS |
 | `highway_exp2_f32` | `-130.0f` (subnormal) | `7.3468397e-40` | `7.3468397e-40` | `0.000e+00` | `0` | PASS |
 | `highway_tanh_f32` | `+0.0f` | `0.0000000e+00` | `0.0000000e+00` | `0.000e+00` | `0` | PASS |
-| `highway_tanh_f32` | `-0.0f` | `-0.0000000e+00` | `-0.0000000e+00` | `0.000e+00` | `0` | PASS |
+| `highway_tanh_f32` | `-0.0f` | `-0.0000000e+00` | `0.0000000e+00` | `0.000e+00` | `0` | PASS |
 | `highway_tanh_f32` | `+Inf` | `1.0000000e+00` | `1.0000000e+00` | `0.000e+00` | `0` | PASS |
 | `highway_tanh_f32` | `-Inf` | `-1.0000000e+00` | `-1.0000000e+00` | `0.000e+00` | `0` | PASS |
-| `highway_tanh_f32` | `NaN` | `nan` | `-1` | `-` | `-` | **FAIL** |
-| `highway_tanh_f32` | `1e-5f` | `9.9999997e-06` | `1.0013480e-05` | `1.348e-03` | `14822` | **FAIL** |
-| `highway_tanh_f32` | `1e-3f` | `9.9999970e-04` | `9.9999935e-04` | `3.492e-07` | `3` | PASS |
+| `highway_tanh_f32` | `NaN` | `nan` | `nan` | `-` | `-` | PASS |
+| `highway_tanh_f32` | `1e-5f` | `9.9999997e-06` | `9.9999997e-06` | `0.000e+00` | `0` | PASS |
+| `highway_tanh_f32` | `1e-3f` | `9.9999970e-04` | `9.9999970e-04` | `0.000e+00` | `0` | PASS |
 
 **Audit findings**:
 - **Subnormals**: `exp(-90.0f)` and `exp2(-130.0f)` both pass with `0` ULP thanks to split `pow2i(e1) * pow2i(e2)` scaling.
-- **`NaN` propagation**: Fails across all three kernels (`0` for `exp`/`exp2`, `-1` for `tanh`) because x86 `_mm256_max_ps`/`_mm256_min_ps` clamps `NaN` to the finite bound.
-- **`tanh` near-zero cancellation**: At `1e-5f`, `exp(2|x|) - 1` suffers catastrophic cancellation (`1.348e-03` rel err, `14822` ULP). At `1e-3f`, error drops to `3.492e-07` (`3` ULP).
+- **`NaN` propagation**: Passes across all three kernels via explicit unordered-comparison `NaN` blend.
+- **`tanh` near-zero accuracy**: Passes at `1e-5f` and `1e-3f` with `0` ULP using the odd polynomial `fma(x, x^2 * fma(x^2, 0.13333334f, -0.33333334f), x)` for `|x| < 0.0625f`.

@@ -120,7 +120,8 @@ inline __m256 highway_exp_f32x8(__m256 x) {
     __m256 under = _mm256_cmp_ps(x, lo, _CMP_LT_OQ);
     __m256 over = _mm256_cmp_ps(x, hi, _CMP_GT_OQ);
     __m256 y0 = _mm256_blendv_ps(y, _mm256_setzero_ps(), under);
-    return _mm256_blendv_ps(y0, _mm256_set1_ps(std::numeric_limits<float>::infinity()), over);
+    __m256 res = _mm256_blendv_ps(y0, _mm256_set1_ps(std::numeric_limits<float>::infinity()), over);
+    return _mm256_blendv_ps(res, x, _mm256_cmp_ps(x, x, _CMP_UNORD_Q));
 }
 
 inline float highway_exp2_scalar(float x) {
@@ -155,7 +156,8 @@ inline __m256 highway_exp2_f32x8(__m256 x) {
     __m256 under = _mm256_cmp_ps(x, lo, _CMP_LT_OQ);
     __m256 over = _mm256_cmp_ps(x, hi, _CMP_GE_OQ);
     __m256 y0 = _mm256_blendv_ps(y, _mm256_setzero_ps(), under);
-    return _mm256_blendv_ps(y0, _mm256_set1_ps(std::numeric_limits<float>::infinity()), over);
+    __m256 res = _mm256_blendv_ps(y0, _mm256_set1_ps(std::numeric_limits<float>::infinity()), over);
+    return _mm256_blendv_ps(res, x, _mm256_cmp_ps(x, x, _CMP_UNORD_Q));
 }
 
 inline float highway_tanh_scalar(float x) {
@@ -178,7 +180,13 @@ inline __m256 highway_tanh_f32x8(__m256 x) {
     __m256 sat = _mm256_cmp_ps(ax, _mm256_set1_ps(9.5f), _CMP_GE_OQ);
     __m256 mag = _mm256_blendv_ps(t, _mm256_set1_ps(1.0f), sat);
     __m256 sign = _mm256_and_ps(x, sign_mask);
-    return _mm256_or_ps(mag, sign);
+    __m256 signed_val = _mm256_or_ps(mag, sign);
+    __m256 x2 = _mm256_mul_ps(x, x);
+    __m256 p = _mm256_fmadd_ps(x2, _mm256_set1_ps(0.13333334f), _mm256_set1_ps(-0.33333334f));
+    __m256 small = _mm256_fmadd_ps(x, _mm256_mul_ps(x2, p), x);
+    __m256 is_small = _mm256_cmp_ps(ax, _mm256_set1_ps(0.0625f), _CMP_LT_OQ);
+    __m256 res = _mm256_blendv_ps(signed_val, small, is_small);
+    return _mm256_blendv_ps(res, x, _mm256_cmp_ps(x, x, _CMP_UNORD_Q));
 }
 
 }  // namespace detail

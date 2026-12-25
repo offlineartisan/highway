@@ -70,7 +70,8 @@ pub fn highway_exp_f32x8(x: f32x8) -> f32x8 {
     let under = x.simd_lt(lo);
     let over = x.simd_gt(hi);
     let y0 = under.select(f32x8::splat(0.0f32), y);
-    over.select(f32x8::splat(f32::INFINITY), y0)
+    let res = over.select(f32x8::splat(f32::INFINITY), y0);
+    x.simd_ne(x).select(x, res)
 }
 
 /// Scalar binary32 `exp2(x)` reusing `dsp_core::exp_estrin5_fma32`.
@@ -116,7 +117,8 @@ pub fn highway_exp2_f32x8(x: f32x8) -> f32x8 {
     let under = x.simd_lt(lo);
     let over = x.simd_ge(hi);
     let y0 = under.select(f32x8::splat(0.0f32), y);
-    over.select(f32x8::splat(f32::INFINITY), y0)
+    let res = over.select(f32x8::splat(f32::INFINITY), y0);
+    x.simd_ne(x).select(x, res)
 }
 
 /// Scalar binary32 `tanh(x)` reusing `highway_exp_scalar` and `dsp_core::tanh_rational32`.
@@ -142,7 +144,15 @@ pub fn highway_tanh_f32x8(x: f32x8) -> f32x8 {
     let sat = ax.simd_ge(f32x8::splat(9.5f32));
     let mag = sat.select(f32x8::splat(1.0f32), t);
     let neg = x.simd_lt(f32x8::splat(0.0f32));
-    neg.select(-mag, mag)
+    let signed = neg.select(-mag, mag);
+    let x2 = x * x;
+    let small = x.mul_add(
+        x2 * x2.mul_add(f32x8::splat(0.13333334f32), f32x8::splat(-0.33333334f32)),
+        x,
+    );
+    let is_small = ax.simd_lt(f32x8::splat(0.0625f32));
+    let res = is_small.select(small, signed);
+    x.simd_ne(x).select(x, res)
 }
 
 /// Slice-level AVX2+FMA `exp` for Highway (`extern "C"` bridge).
