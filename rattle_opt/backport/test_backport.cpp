@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 using Clock = std::chrono::steady_clock;
@@ -188,5 +189,82 @@ int main() {
         std::fprintf(stderr, "FAIL: accuracy outside expected bounds\n");
         return 1;
     }
+
+    // Edge-case & numerical audit (runs through AVX2+FMA path via 8-lane vectors).
+    auto run_edge_cases = [](const char* fn_name,
+                             void (*fn)(const float*, float*, std::size_t),
+                             float (*ref_fn)(float),
+                             const std::vector<std::pair<const char*, float>>& cases) {
+        std::printf("\nEdge-case audit: %s (AVX2+FMA path)\n", fn_name);
+        std::printf("%-16s | %14s | %14s | %11s | %10s | %s\n",
+                    "Input", "Expected", "Got", "Rel Err", "ULP", "Status");
+        std::printf("-----------------+----------------+----------------+-------------+------------+--------\n");
+        const std::size_t n = std::max<std::size_t>(cases.size(), 8);
+        std::vector<float> in(n, 0.0f);
+        std::vector<float> out(n, 0.0f);
+        for (std::size_t i = 0; i < cases.size(); ++i) in[i] = cases[i].second;
+        fn(in.data(), out.data(), n);
+        for (std::size_t i = 0; i < cases.size(); ++i) {
+            float x = cases[i].second;
+            float exp_v = ref_fn(x);
+            float got_v = out[i];
+            uint32_t u = ulp_diff(got_v, exp_v);
+            double rel = 0.0;
+            bool ok = false;
+            if (std::isnan(exp_v)) {
+                ok = std::isnan(got_v);
+                rel = std::numeric_limits<double>::quiet_NaN();
+            } else if (std::isinf(exp_v)) {
+                ok = std::isinf(got_v) && (std::signbit(got_v) == std::signbit(exp_v));
+                rel = ok ? 0.0 : std::numeric_limits<double>::infinity();
+            } else if (exp_v == 0.0f) {
+                ok = (got_v == 0.0f);
+                rel = (got_v == 0.0f) ? 0.0 : std::numeric_limits<double>::infinity();
+            } else {
+                rel = std::abs(static_cast<double>(got_v) - static_cast<double>(exp_v)) /
+                      std::abs(static_cast<double>(exp_v));
+                ok = (u <= 4);
+            }
+            if (std::isnan(exp_v) || std::isinf(exp_v)) {
+                std::printf("%-16s | %14g | %14g | %11s | %10s | %s\n",
+                            cases[i].first, exp_v, got_v, "-", "-", ok ? "PASS" : "FAIL");
+            } else {
+                std::printf("%-16s | %14.7e | %14.7e | %11.3e | %10u | %s\n",
+                            cases[i].first, exp_v, got_v, rel, u, ok ? "PASS" : "FAIL");
+            }
+        }
+    };
+
+    const float inf = std::numeric_limits<float>::infinity();
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+
+    run_edge_cases("highway_exp_f32", highway_backport::highway_exp_f32, std::expf, {
+        {"+0.0f",  0.0f},
+        {"-0.0f", -0.0f},
+        {"+Inf",   inf},
+        {"-Inf",  -inf},
+        {"NaN",    qnan},
+        {"-90.0f (subn)", -90.0f},
+    });
+
+    run_edge_cases("highway_exp2_f32", highway_backport::highway_exp2_f32, std::exp2f, {
+        {"+0.0f",  0.0f},
+        {"-0.0f", -0.0f},
+        {"+Inf",   inf},
+        {"-Inf",  -inf},
+        {"NaN",    qnan},
+        {"-130.0f (subn)", -130.0f},
+    });
+
+    run_edge_cases("highway_tanh_f32", highway_backport::highway_tanh_f32, std::tanhf, {
+        {"+0.0f",   0.0f},
+        {"-0.0f",  -0.0f},
+        {"+Inf",    inf},
+        {"-Inf",   -inf},
+        {"NaN",     qnan},
+        {"1e-5f",   1e-5f},
+        {"1e-3f",   1e-3f},
+    });
+
     return 0;
 }
