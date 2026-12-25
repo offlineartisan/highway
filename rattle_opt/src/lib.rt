@@ -1,7 +1,7 @@
 #![targets("x86_64-linux")]
 #![total]
 
-//! Verified AVX2+FMA SIMD math kernels (`exp`, `exp2`, `tanh`) for Highway,
+//! Verified AVX2+FMA SIMD math kernels (`exp`, `exp2`, `tanh`, fused `softmax`) for Highway,
 //! built directly on `@rattle_dsp_proofs//dsp_core` proved building blocks.
 
 use core::simd::prelude::*;
@@ -248,6 +248,127 @@ pub extern "C" fn highway_tanh_f32(inp: &[f32], out: &mut [f32])
     }
 }
 
+/// Horizontal max across 8 `f32` lanes.
+#[inline(always)]
+fn hmax_f32x8(v: f32x8) -> f32 {
+    let a = v.to_array();
+    let m01 = if a[0] > a[1] { a[0] } else { a[1] };
+    let m23 = if a[2] > a[3] { a[2] } else { a[3] };
+    let m45 = if a[4] > a[5] { a[4] } else { a[5] };
+    let m67 = if a[6] > a[7] { a[6] } else { a[7] };
+    let m03 = if m01 > m23 { m01 } else { m23 };
+    let m47 = if m45 > m67 { m45 } else { m67 };
+    if m03 > m47 { m03 } else { m47 }
+}
+
+/// Horizontal sum across 8 `f32` lanes.
+#[inline(always)]
+fn hsum_f32x8(v: f32x8) -> f32 {
+    let a = v.to_array();
+    let s01 = dsp_core::add32(a[0], a[1]);
+    let s23 = dsp_core::add32(a[2], a[3]);
+    let s45 = dsp_core::add32(a[4], a[5]);
+    let s67 = dsp_core::add32(a[6], a[7]);
+    let s03 = dsp_core::add32(s01, s23);
+    let s47 = dsp_core::add32(s45, s67);
+    dsp_core::add32(s03, s47)
+}
+
+/// Slice-level fused AVX2+FMA `softmax` for Highway (`extern "C"` bridge).
+#[unsafe(no_mangle)]
+pub extern "C" fn highway_softmax_f32(inp: &[f32], out: &mut [f32])
+    requires { length inp.now ≡ length out.old }
+    ensures { length out.new ≡ length out.old }
+{
+    let n = inp.len();
+    if n == 0 {
+        return;
+    }
+
+    // Pass 1: 2x-unrolled max reduction.
+    let mut m0 = f32x8::splat(f32::NEG_INFINITY);
+    let mut m1 = f32x8::splat(f32::NEG_INFINITY);
+    let mut m16: usize = 0;
+    while m16 + 16 <= n {
+        let v0 = f32x8::from_slice(&inp[m16..m16 + 8]);
+        let v1 = f32x8::from_slice(&inp[m16 + 8..m16 + 16]);
+        m0 = m0.simd_max(v0);
+        m1 = m1.simd_max(v1);
+        m16 += 16;
+    }
+    let mut m8: usize = m16;
+    while m8 + 8 <= n {
+        let v = f32x8::from_slice(&inp[m8..m8 + 8]);
+        m0 = m0.simd_max(v);
+        m8 += 8;
+    }
+    let mut max_val = hmax_f32x8(m0.simd_max(m1));
+    let mut mt: usize = m8;
+    while mt < n {
+        let x = inp[mt];
+        if x > max_val {
+            max_val = x;
+        }
+        mt += 1;
+    }
+
+    // Pass 2: fused exp(x - max) + 2x-unrolled sum accumulation.
+    let vmax = f32x8::splat(max_val);
+    let mut s0 = f32x8::splat(0.0f32);
+    let mut s1 = f32x8::splat(0.0f32);
+    let mut e16: usize = 0;
+    while e16 + 16 <= n {
+        let v0 = f32x8::from_slice(&inp[e16..e16 + 8]);
+        let v1 = f32x8::from_slice(&inp[e16 + 8..e16 + 16]);
+        let y0 = highway_exp_f32x8(v0 - vmax);
+        let y1 = highway_exp_f32x8(v1 - vmax);
+        y0.copy_to_slice(&mut out[e16..e16 + 8]);
+        y1.copy_to_slice(&mut out[e16 + 8..e16 + 16]);
+        s0 = s0 + y0;
+        s1 = s1 + y1;
+        e16 += 16;
+    }
+    let mut e8: usize = e16;
+    while e8 + 8 <= n {
+        let v = f32x8::from_slice(&inp[e8..e8 + 8]);
+        let y = highway_exp_f32x8(v - vmax);
+        y.copy_to_slice(&mut out[e8..e8 + 8]);
+        s0 = s0 + y;
+        e8 += 8;
+    }
+    let mut sum = hsum_f32x8(s0 + s1);
+    let mut et: usize = e8;
+    while et < n {
+        let y = highway_exp_scalar(dsp_core::sub32(inp[et], max_val));
+        out[et] = y;
+        sum = dsp_core::add32(sum, y);
+        et += 1;
+    }
+
+    // Pass 3: 2x-unrolled normalization.
+    let inv = dsp_core::div32(1.0f32, sum);
+    let vinv = f32x8::splat(inv);
+    let mut n16: usize = 0;
+    while n16 + 16 <= n {
+        let y0 = f32x8::from_slice(&out[n16..n16 + 8]) * vinv;
+        let y1 = f32x8::from_slice(&out[n16 + 8..n16 + 16]) * vinv;
+        y0.copy_to_slice(&mut out[n16..n16 + 8]);
+        y1.copy_to_slice(&mut out[n16 + 8..n16 + 16]);
+        n16 += 16;
+    }
+    let mut n8: usize = n16;
+    while n8 + 8 <= n {
+        let y = f32x8::from_slice(&out[n8..n8 + 8]) * vinv;
+        y.copy_to_slice(&mut out[n8..n8 + 8]);
+        n8 += 8;
+    }
+    let mut nt: usize = n8;
+    while nt < n {
+        out[nt] = dsp_core::mul32(out[nt], inv);
+        nt += 1;
+    }
+}
+
 #[test]
 fn test_highway_math_opt_smoke()
     panics_only_if { ⊤ }
@@ -289,4 +410,47 @@ fn test_highway_math_opt_smoke()
     assert!(dsp_core::sub32(ys_tanh[9], 0.24491866).abs() < 1e-5);
     assert!(dsp_core::sub32(ys_tanh[17], 0.7615942).abs() < 1e-5);
     assert!(dsp_core::sub32(ys_tanh[19], 0.24491866).abs() < 1e-5);
+
+    // Smoke test for fused softmax on 20 elements (hits 16-wide + scalar tail) and 0 elements.
+    let empty_in: [f32; 0] = [];
+    let mut empty_out: [f32; 0] = [];
+    highway_softmax_f32(&empty_in, &mut empty_out);
+
+    let mut ys_sm = [0.0f32; 20];
+    highway_softmax_f32(&xs, &mut ys_sm);
+    let sm_sum = dsp_core::add32(
+        dsp_core::add32(
+            hsum_f32x8(f32x8::from_slice(&ys_sm[0..8])),
+            hsum_f32x8(f32x8::from_slice(&ys_sm[8..16])),
+        ),
+        dsp_core::add32(
+            dsp_core::add32(ys_sm[16], ys_sm[17]),
+            dsp_core::add32(ys_sm[18], ys_sm[19]),
+        ),
+    );
+    assert!(dsp_core::sub32(sm_sum, 1.0f32).abs() < 1e-5);
+    // xs[7] == 10.0 is the unique max (next highest is 4.0 -> exp(-6) ≈ 0.00248),
+    // so ys_sm[7] should dominate (> 0.99).
+    assert!(ys_sm[7] > 0.99f32);
+    assert!(ys_sm[0] > 0.0f32);
+    assert!(ys_sm[19] > 0.0f32);
+
+    // Uniform input of length 25 (hits 16-wide + 8-wide + scalar tail): each prob = 1/25 = 0.04.
+    let uniform_in = [3.5f32; 25];
+    let mut uniform_out = [0.0f32; 25];
+    highway_softmax_f32(&uniform_in, &mut uniform_out);
+    let u_sum = dsp_core::add32(
+        dsp_core::add32(
+            hsum_f32x8(f32x8::from_slice(&uniform_out[0..8])),
+            hsum_f32x8(f32x8::from_slice(&uniform_out[8..16])),
+        ),
+        dsp_core::add32(
+            hsum_f32x8(f32x8::from_slice(&uniform_out[16..24])),
+            uniform_out[24],
+        ),
+    );
+    assert!(dsp_core::sub32(u_sum, 1.0f32).abs() < 1e-5);
+    assert!(dsp_core::sub32(uniform_out[0], 0.04f32).abs() < 1e-6);
+    assert!(dsp_core::sub32(uniform_out[16], 0.04f32).abs() < 1e-6);
+    assert!(dsp_core::sub32(uniform_out[24], 0.04f32).abs() < 1e-6);
 }

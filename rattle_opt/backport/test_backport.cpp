@@ -47,6 +47,41 @@ static void backport_tanh_loop(const float* __restrict__ in, float* __restrict__
     highway_backport::highway_tanh_f32(in, out, n);
 }
 
+__attribute__((noinline))
+static void scalar_softmax_row(const float* __restrict__ in, float* __restrict__ out, std::size_t n) {
+    if (n == 0) return;
+    float max_val = in[0];
+    for (std::size_t i = 1; i < n; ++i) {
+        if (in[i] > max_val) max_val = in[i];
+    }
+    float sum = 0.0f;
+    for (std::size_t i = 0; i < n; ++i) {
+        float e = std::expf(in[i] - max_val);
+        out[i] = e;
+        sum += e;
+    }
+    float inv = 1.0f / sum;
+    for (std::size_t i = 0; i < n; ++i) {
+        out[i] *= inv;
+    }
+}
+
+__attribute__((noinline))
+static void scalar_softmax_batched(const float* __restrict__ in, float* __restrict__ out,
+                                   std::size_t rows, std::size_t cols) {
+    for (std::size_t r = 0; r < rows; ++r) {
+        scalar_softmax_row(in + r * cols, out + r * cols, cols);
+    }
+}
+
+__attribute__((noinline))
+static void backport_softmax_batched(const float* __restrict__ in, float* __restrict__ out,
+                                     std::size_t rows, std::size_t cols) {
+    for (std::size_t r = 0; r < rows; ++r) {
+        highway_backport::highway_softmax_f32(in + r * cols, out + r * cols, cols);
+    }
+}
+
 static uint32_t float_to_ordered(float f) {
     uint32_t u;
     std::memcpy(&u, &f, sizeof(u));
@@ -265,6 +300,115 @@ int main() {
         {"1e-5f",   1e-5f},
         {"1e-3f",   1e-3f},
     });
+
+    // Batched 128 x 512 Transformer Softmax benchmark (vs scalar std::expf reference).
+    constexpr std::size_t SM_ROWS = 128;
+    constexpr std::size_t SM_COLS = 512;
+    constexpr std::size_t SM_TOTAL = SM_ROWS * SM_COLS;
+    std::vector<float> sm_in(SM_TOTAL);
+    for (std::size_t r = 0; r < SM_ROWS; ++r) {
+        for (std::size_t c = 0; c < SM_COLS; ++c) {
+            double phase = 0.017 * static_cast<double>(r * 31 + c * 13);
+            sm_in[r * SM_COLS + c] = static_cast<float>(6.0 * std::sin(phase) + 2.0 * std::cos(phase * 0.37));
+        }
+    }
+    std::vector<float> sm_ref(SM_TOTAL, 0.0f);
+    std::vector<float> sm_out(SM_TOTAL, 0.0f);
+
+    scalar_softmax_batched(sm_in.data(), sm_ref.data(), SM_ROWS, SM_COLS);
+    backport_softmax_batched(sm_in.data(), sm_out.data(), SM_ROWS, SM_COLS);
+
+    double max_prob_err = 0.0;
+    double max_sum_err = 0.0;
+    for (std::size_t r = 0; r < SM_ROWS; ++r) {
+        double row_sum = 0.0;
+        for (std::size_t c = 0; c < SM_COLS; ++c) {
+            std::size_t idx = r * SM_COLS + c;
+            row_sum += static_cast<double>(sm_out[idx]);
+            double e = std::abs(static_cast<double>(sm_out[idx]) - static_cast<double>(sm_ref[idx]));
+            if (e > max_prob_err) max_prob_err = e;
+        }
+        double se = std::abs(row_sum - 1.0);
+        if (se > max_sum_err) max_sum_err = se;
+    }
+
+    constexpr int sm_warmup = 50;
+    constexpr int sm_samples = 101;
+    constexpr int sm_inner = 5;
+    volatile float sm_sink = 0.0f;
+    for (int i = 0; i < sm_warmup; ++i) {
+        scalar_softmax_batched(sm_in.data(), sm_ref.data(), SM_ROWS, SM_COLS);
+        sm_sink += sm_ref[i % SM_TOTAL];
+        backport_softmax_batched(sm_in.data(), sm_out.data(), SM_ROWS, SM_COLS);
+        sm_sink += sm_out[i % SM_TOTAL];
+    }
+
+    std::vector<double> sm_scalar_s(sm_samples);
+    for (int s = 0; s < sm_samples; ++s) {
+        auto t0 = Clock::now();
+        for (int k = 0; k < sm_inner; ++k) {
+            scalar_softmax_batched(sm_in.data(), sm_ref.data(), SM_ROWS, SM_COLS);
+            sm_sink += sm_ref[k];
+        }
+        auto t1 = Clock::now();
+        double ns = std::chrono::duration<double, std::nano>(t1 - t0).count();
+        sm_scalar_s[s] = ns / (static_cast<double>(SM_TOTAL) * sm_inner);
+    }
+
+    std::vector<double> sm_backport_s(sm_samples);
+    for (int s = 0; s < sm_samples; ++s) {
+        auto t0 = Clock::now();
+        for (int k = 0; k < sm_inner; ++k) {
+            backport_softmax_batched(sm_in.data(), sm_out.data(), SM_ROWS, SM_COLS);
+            sm_sink += sm_out[k];
+        }
+        auto t1 = Clock::now();
+        double ns = std::chrono::duration<double, std::nano>(t1 - t0).count();
+        sm_backport_s[s] = ns / (static_cast<double>(SM_TOTAL) * sm_inner);
+    }
+    (void)sm_sink;
+
+    std::sort(sm_scalar_s.begin(), sm_scalar_s.end());
+    std::sort(sm_backport_s.begin(), sm_backport_s.end());
+    double sm_scalar_med = sm_scalar_s[sm_samples / 2];
+    double sm_backport_med = sm_backport_s[sm_samples / 2];
+
+    std::printf("\nBatched Transformer Softmax (%zu x %zu = %zu floats) | C++17 Backport vs Scalar std::expf Ref\n\n",
+                SM_ROWS, SM_COLS, SM_TOTAL);
+    std::printf("%-20s | %12s | %14s | %8s | %13s | %14s\n",
+                "Kernel", "Scalar ns/el", "Backport ns/el", "Speedup",
+                "Max Prob Err", "Max |sum-1|");
+    std::printf("---------------------+--------------+----------------+----------+---------------+---------------\n");
+    std::printf("%-20s | %12.3f | %14.3f | %7.2fx | %13.3e | %14.3e\n",
+                "highway_softmax_f32", sm_scalar_med, sm_backport_med,
+                sm_scalar_med / sm_backport_med, max_prob_err, max_sum_err);
+
+    // Edge-case checks for softmax: n = 0, n = 1, n = 25 (16 + 8 + 1 tail).
+    highway_backport::highway_softmax_f32(nullptr, nullptr, 0);
+    float one_in[1] = {42.0f};
+    float one_out[1] = {0.0f};
+    highway_backport::highway_softmax_f32(one_in, one_out, 1);
+    if (std::abs(one_out[0] - 1.0f) > 1e-6f) {
+        std::fprintf(stderr, "FAIL: softmax(n=1) got %.7e\n", one_out[0]);
+        return 1;
+    }
+    float tail_in[25];
+    float tail_out[25];
+    for (int i = 0; i < 25; ++i) tail_in[i] = 3.5f;
+    highway_backport::highway_softmax_f32(tail_in, tail_out, 25);
+    double tail_sum = 0.0;
+    for (int i = 0; i < 25; ++i) {
+        if (std::abs(tail_out[i] - 0.04f) > 1e-6f) {
+            std::fprintf(stderr, "FAIL: softmax(n=25) lane %d got %.7e\n", i, tail_out[i]);
+            return 1;
+        }
+        tail_sum += tail_out[i];
+    }
+    if (max_prob_err > 1e-6 || max_sum_err > 1e-5 || std::abs(tail_sum - 1.0) > 1e-5) {
+        std::fprintf(stderr, "FAIL: softmax accuracy outside bounds (prob=%.3e, sum=%.3e)\n",
+                     max_prob_err, max_sum_err);
+        return 1;
+    }
 
     return 0;
 }

@@ -7,6 +7,7 @@
   - `hn::Exp(d, x)` (`highway_exp_f32` in `rattle_opt/src/lib.rt`)
   - `hn::Exp2(d, x)` (`highway_exp2_f32` in `rattle_opt/src/lib.rt`)
   - `hn::Tanh(d, x)` (`highway_tanh_f32` in `rattle_opt/src/lib.rt`)
+  - Fused Transformer Softmax (`highway_softmax_f32` in `rattle_opt/src/lib.rt`: 2x-unrolled max -> fused `exp(x - max)` + 2x-unrolled sum -> 2x-unrolled normalization)
 - **Target architecture**: `x86_64-linux` (AVX2+FMA, 8-wide `f32x8`, 2x unrolled = 16 lanes/iter).
 
 ## Open Upstream PRs
@@ -21,6 +22,7 @@
   - `exp(x)` on `[-20, 20]`: `<= 2` ULP (`1` ULP in Rattle `.so`, `2` ULP in C++ backport).
   - `exp2(x)` on `[-30, 30]`: `<= 2` ULP (`1` ULP in Rattle `.so`, `2` ULP in C++ backport).
   - `tanh(x)` on `[-10, 10]`: `<= 1e-6` max abs error (`5.96e-8` / `4` ULP in Rattle `.so`, `8.94e-8` / `8` ULP in C++ backport), using an odd polynomial for `|x| < 0.0625f` to eliminate near-zero cancellation.
+  - `softmax(x)` on batched `128 × 512` logits in `[-8, 8]`: max probability error `4.84e-8` (Rattle `.so`) / `5.22e-8` (C++ backport), max `|sum(p) - 1.0|` = `1.31e-7` (Rattle `.so`) / `1.19e-7` (C++ backport); handles `n == 0` early return and arbitrary non-multiple-of-16 tails.
 - **Subnormals**:
   - `exp(-90.0f)` and `exp2(-130.0f)` are handled cleanly (`0` ULP) via split exponent scaling `pow2i(e1) * pow2i(e2)`.
 - **Special values**:
@@ -30,7 +32,7 @@
 
 Highway **already ships** native SIMD `hn::Exp`, `hn::Exp2`, and `hn::Tanh` in `hwy/contrib/math/math-inl.h`.
 
-The current benchmarks in `rattle_opt/bench/bench.cpp`, `rattle_opt/backport/test_backport.cpp`, and `rattle_opt/BENCHMARK.md` compare our AVX2+FMA kernels against **scalar** `std::expf` / `std::exp2f` / `std::tanhf` loops (`-O3 -march=native`). That is a **scalar reference baseline**, **not** a head-to-head comparison against Highway's native SIMD `hn::Exp` / `hn::Exp2` / `hn::Tanh`. Speedups (3.86x–8.27x) reflect SIMD-vs-scalar acceleration and must not be cited as speedups over Highway's existing SIMD math library.
+The current benchmarks in `rattle_opt/bench/bench.cpp`, `rattle_opt/backport/test_backport.cpp`, and `rattle_opt/BENCHMARK.md` compare our AVX2+FMA kernels against **scalar** `std::expf` / `std::exp2f` / `std::tanhf` and scalar `std::expf` Softmax loops (`-O3 -march=native`). That is a **scalar reference baseline**, **not** a head-to-head comparison against Highway's native SIMD `hn::Exp` / `hn::Exp2` / `hn::Tanh`. Speedups (3.86x–8.27x; 4.88x Rattle / 7.29x backport for batched `128 × 512` Softmax) reflect SIMD-vs-scalar acceleration and must not be cited as speedups over Highway's existing SIMD math library.
 
 Both `bench.cpp` and `test_backport.cpp` use `__attribute__((noinline))` wrappers and `volatile float sink` accumulators inside the timed loops, preventing dead-code elimination (DCE).
 

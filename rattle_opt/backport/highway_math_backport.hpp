@@ -1,7 +1,8 @@
 #pragma once
 
 // Self-contained C++17 AVX2+FMA backport of the 2x-unrolled `highway_exp_f32`,
-// `highway_exp2_f32`, and `highway_tanh_f32` kernels from `rattle_opt/src/lib.rt`.
+// `highway_exp2_f32`, `highway_tanh_f32`, and fused `highway_softmax_f32`
+// kernels from `rattle_opt/src/lib.rt`.
 //
 // IMPORTANT: Rattle formal proofs cover ONLY `rattle_opt/src/lib.rt`, NOT this
 // C++ backport. This header is provided as a drop-in C++17 reference/backport
@@ -189,6 +190,24 @@ inline __m256 highway_tanh_f32x8(__m256 x) {
     return _mm256_blendv_ps(res, x, _mm256_cmp_ps(x, x, _CMP_UNORD_Q));
 }
 
+inline float hmax_f32x8(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 m4 = _mm_max_ps(lo, hi);
+    __m128 m2 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+    __m128 m1 = _mm_max_ss(m2, _mm_shuffle_ps(m2, m2, 0x55));
+    return _mm_cvtss_f32(m1);
+}
+
+inline float hsum_f32x8(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s4 = _mm_add_ps(lo, hi);
+    __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    __m128 s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 0x55));
+    return _mm_cvtss_f32(s1);
+}
+
 }  // namespace detail
 
 inline void highway_exp_f32(const float* __restrict__ inp,
@@ -254,6 +273,81 @@ inline void highway_tanh_f32(const float* __restrict__ inp,
     }
     for (; i < n; ++i) {
         out[i] = detail::highway_tanh_scalar(inp[i]);
+    }
+}
+
+inline void highway_softmax_f32(const float* __restrict__ inp,
+                                float* __restrict__ out,
+                                std::size_t n) {
+    if (n == 0) {
+        return;
+    }
+
+    // Pass 1: 2x-unrolled max reduction.
+    __m256 m0 = _mm256_set1_ps(-std::numeric_limits<float>::infinity());
+    __m256 m1 = _mm256_set1_ps(-std::numeric_limits<float>::infinity());
+    std::size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m256 v0 = _mm256_loadu_ps(inp + i);
+        __m256 v1 = _mm256_loadu_ps(inp + i + 8);
+        m0 = _mm256_max_ps(m0, v0);
+        m1 = _mm256_max_ps(m1, v1);
+    }
+    for (; i + 8 <= n; i += 8) {
+        __m256 v = _mm256_loadu_ps(inp + i);
+        m0 = _mm256_max_ps(m0, v);
+    }
+    float max_val = detail::hmax_f32x8(_mm256_max_ps(m0, m1));
+    for (; i < n; ++i) {
+        if (inp[i] > max_val) {
+            max_val = inp[i];
+        }
+    }
+
+    // Pass 2: fused exp(x - max) + 2x-unrolled sum accumulation.
+    const __m256 vmax = _mm256_set1_ps(max_val);
+    __m256 s0 = _mm256_setzero_ps();
+    __m256 s1 = _mm256_setzero_ps();
+    i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m256 v0 = _mm256_loadu_ps(inp + i);
+        __m256 v1 = _mm256_loadu_ps(inp + i + 8);
+        __m256 y0 = detail::highway_exp_f32x8(_mm256_sub_ps(v0, vmax));
+        __m256 y1 = detail::highway_exp_f32x8(_mm256_sub_ps(v1, vmax));
+        _mm256_storeu_ps(out + i, y0);
+        _mm256_storeu_ps(out + i + 8, y1);
+        s0 = _mm256_add_ps(s0, y0);
+        s1 = _mm256_add_ps(s1, y1);
+    }
+    for (; i + 8 <= n; i += 8) {
+        __m256 v = _mm256_loadu_ps(inp + i);
+        __m256 y = detail::highway_exp_f32x8(_mm256_sub_ps(v, vmax));
+        _mm256_storeu_ps(out + i, y);
+        s0 = _mm256_add_ps(s0, y);
+    }
+    float sum = detail::hsum_f32x8(_mm256_add_ps(s0, s1));
+    for (; i < n; ++i) {
+        float y = detail::highway_exp_scalar(inp[i] - max_val);
+        out[i] = y;
+        sum += y;
+    }
+
+    // Pass 3: 2x-unrolled normalization.
+    const float inv = 1.0f / sum;
+    const __m256 vinv = _mm256_set1_ps(inv);
+    i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m256 y0 = _mm256_mul_ps(_mm256_loadu_ps(out + i), vinv);
+        __m256 y1 = _mm256_mul_ps(_mm256_loadu_ps(out + i + 8), vinv);
+        _mm256_storeu_ps(out + i, y0);
+        _mm256_storeu_ps(out + i + 8, y1);
+    }
+    for (; i + 8 <= n; i += 8) {
+        __m256 y = _mm256_mul_ps(_mm256_loadu_ps(out + i), vinv);
+        _mm256_storeu_ps(out + i, y);
+    }
+    for (; i < n; ++i) {
+        out[i] *= inv;
     }
 }
 
