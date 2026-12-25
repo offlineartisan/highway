@@ -34,6 +34,11 @@ HWY_CONTRIB_TESTS = (
     ),
     (
         "hwy/contrib/algo/",
+        "softmax_test",
+        [":algo"],
+    ),
+    (
+        "hwy/contrib/algo/",
         "transform_test",
         [":algo"],
     ),

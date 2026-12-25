@@ -288,6 +288,7 @@ list(APPEND HWY_CONTRIB_SOURCES
     hwy/contrib/algo/find-inl.h
     hwy/contrib/algo/is_sorted-inl.h
     hwy/contrib/algo/minmax-inl.h
+    hwy/contrib/algo/softmax-inl.h
     hwy/contrib/algo/transform-inl.h
     hwy/contrib/unroller/unroller-inl.h
 )
@@ -1162,6 +1163,7 @@ list(APPEND HWY_TEST_FILES
   hwy/contrib/algo/find_test.cc
   hwy/contrib/algo/is_sorted_test.cc
   hwy/contrib/algo/minmax_value_test.cc
+  hwy/contrib/algo/softmax_test.cc
   hwy/contrib/algo/transform_test.cc
   hwy/contrib/bit_pack/bit_pack_test.cc
   hwy/contrib/coder/range_coder_test.cc
@@ -1260,7 +1262,7 @@ foreach (TESTFILE IN LISTS HWY_TEST_FILES)
       mul_test nanobenchmark_test neg_test perf_counters_test
       random_test reduction_test resize_test reverse_test
       rotate_test saturated_test shift_test shuffle4_test
-      sign_test skeleton_test slide_up_down_test stats_test
+      sign_test skeleton_test slide_up_down_test softmax_test stats_test
       sums_abs_diff_test swizzle_block_test swizzle_test table_test
       targets_test test_util_test transform_test truncate_test
       tuple_test unroller_test widen_mul_test
