@@ -121,38 +121,71 @@ pub fn highway_exp2_f32x8(x: f32x8) -> f32x8 {
     x.simd_ne(x).select(x, res)
 }
 
-/// Scalar binary32 `tanh(x)` reusing `highway_exp_scalar` and `dsp_core::tanh_rational32`.
+/// Copy sign bit from `sgn` onto `mag` (for non-negative `mag` or NaN passthrough).
 #[inline(always)]
-pub fn highway_tanh_scalar(x: f32) -> f32 {
-    let ax = x.abs();
-    if ax >= 9.5f32 {
-        return if x < 0.0f32 { -1.0f32 } else { 1.0f32 };
-    }
-    let e2 = highway_exp_scalar(dsp_core::add32(ax, ax));
-    let em1 = dsp_core::sub32(e2, 1.0f32);
-    let t = dsp_core::tanh_rational32(em1);
-    if x < 0.0f32 { -t } else { t }
+fn copysign_f32x8(mag: f32x8, sgn: f32x8) -> f32x8 {
+    let mb = dsp_core::f32x8_to_i32x8(mag);
+    let sb = dsp_core::f32x8_to_i32x8(sgn) & i32x8::splat(i32::MIN);
+    let bits = (mb | sb).cast::<u32>().to_array();
+    f32x8::from_array([
+        f32::from_bits(bits[0]), f32::from_bits(bits[1]), f32::from_bits(bits[2]), f32::from_bits(bits[3]),
+        f32::from_bits(bits[4]), f32::from_bits(bits[5]), f32::from_bits(bits[6]), f32::from_bits(bits[7]),
+    ])
 }
 
-/// 8-wide AVX2+FMA `tanh(x)` reusing `highway_exp_f32x8` and `dsp_core::tanh_rational_f32x8`.
+/// Scalar binary32 `tanh(x)` using the `expm1` algorithm.
+#[inline(always)]
+pub fn highway_tanh_scalar(x: f32) -> f32 {
+    if x != x {
+        return x;
+    }
+    let ax = x.abs();
+    let xc = if ax < 9.5f32 { ax } else { 9.5f32 };
+    let t = dsp_core::add32(xc, xc);
+    let q = dsp_core::mul32(t, INV_LN2).round_ties_even();
+    let r = dsp_core::cw_reduce_fma32(t, q, NEG_LN2_HI, NEG_LN2_LO);
+    let r2 = dsp_core::mul32(r, r);
+    let r4 = dsp_core::mul32(r2, r2);
+    let q0 = r.mul_add(EXP_C1, EXP_C0);
+    let q1 = r.mul_add(EXP_C3, EXP_C2);
+    let q2 = r.mul_add(EXP_C5, EXP_C4);
+    let p = r4.mul_add(q2, r2.mul_add(q1, q0));
+    let y = r2.mul_add(p, r);
+    let qi = Simd::<f32, 1>::splat(q).cast::<i32>().to_array()[0];
+    let pow2q = dsp_core::pow2i_f32(qi);
+    let em1 = y.mul_add(pow2q, dsp_core::sub32(pow2q, 1.0f32));
+    let z = dsp_core::tanh_rational32(em1);
+    let bits = z.to_bits() | (x.to_bits() & 0x8000_0000_u32);
+    f32::from_bits(bits)
+}
+
+/// 8-wide AVX2+FMA `tanh(x)` using the `expm1` algorithm.
 #[inline(always)]
 pub fn highway_tanh_f32x8(x: f32x8) -> f32x8 {
     let ax = x.abs();
-    let e2 = highway_exp_f32x8(ax + ax);
-    let em1 = e2 - f32x8::splat(1.0f32);
-    let t = dsp_core::tanh_rational_f32x8(em1);
-    let sat = ax.simd_ge(f32x8::splat(9.5f32));
-    let mag = sat.select(f32x8::splat(1.0f32), t);
-    let neg = x.simd_lt(f32x8::splat(0.0f32));
-    let signed = neg.select(-mag, mag);
-    let x2 = x * x;
-    let small = x.mul_add(
-        x2 * x2.mul_add(f32x8::splat(0.13333334f32), f32x8::splat(-0.33333334f32)),
-        x,
+    let xc = ax.simd_min(f32x8::splat(9.5f32));
+    let t = xc + xc;
+    let q_magic = t.mul_add(f32x8::splat(INV_LN2), f32x8::splat(MAGIC_F32));
+    let q = q_magic - f32x8::splat(MAGIC_F32);
+    let qi = dsp_core::f32x8_to_i32x8(q_magic) - i32x8::splat(MAGIC_I32);
+    let pow2q = dsp_core::pow2i_f32x8(qi);
+    let r = dsp_core::cw_reduce_fma_f32x8(
+        t,
+        q,
+        f32x8::splat(NEG_LN2_HI),
+        f32x8::splat(NEG_LN2_LO),
     );
-    let is_small = ax.simd_lt(f32x8::splat(0.0625f32));
-    let res = is_small.select(small, signed);
-    x.simd_ne(x).select(x, res)
+    let r2 = r * r;
+    let r4 = r2 * r2;
+    let q0 = r.mul_add(f32x8::splat(EXP_C1), f32x8::splat(EXP_C0));
+    let q1 = r.mul_add(f32x8::splat(EXP_C3), f32x8::splat(EXP_C2));
+    let q2 = r.mul_add(f32x8::splat(EXP_C5), f32x8::splat(EXP_C4));
+    let p = r4.mul_add(q2, r2.mul_add(q1, q0));
+    let y = r2.mul_add(p, r);
+    let em1 = y.mul_add(pow2q, pow2q - f32x8::splat(1.0f32));
+    let z = dsp_core::tanh_rational_f32x8(em1);
+    let z_nan = x.simd_ne(x).select(x, z);
+    copysign_f32x8(z_nan, x)
 }
 
 /// Slice-level AVX2+FMA `exp` for Highway (`extern "C"` bridge).

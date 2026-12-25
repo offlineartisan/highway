@@ -162,32 +162,51 @@ inline __m256 highway_exp2_f32x8(__m256 x) {
 }
 
 inline float highway_tanh_scalar(float x) {
-    float ax = std::fabs(x);
-    if (ax >= 9.5f) {
-        return (x < 0.0f) ? -1.0f : 1.0f;
+    if (std::isnan(x)) {
+        return x;
     }
-    float e2 = highway_exp_scalar(ax + ax);
-    float em1 = e2 - 1.0f;
-    float t = tanh_rational32(em1);
-    return (x < 0.0f) ? -t : t;
+    float ax = std::fabs(x);
+    float xc = (ax < 9.5f) ? ax : 9.5f;
+    float t = xc + xc;
+    float q = std::nearbyintf(t * INV_LN2);
+    float r = cw_reduce_fma32(t, q);
+    float r2 = r * r;
+    float r4 = r2 * r2;
+    float q0 = std::fmaf(r, EXP_C1, EXP_C0);
+    float q1 = std::fmaf(r, EXP_C3, EXP_C2);
+    float q2 = std::fmaf(r, EXP_C5, EXP_C4);
+    float p = std::fmaf(r4, q2, std::fmaf(r2, q1, q0));
+    float y = std::fmaf(r2, p, r);
+    int32_t qi = static_cast<int32_t>(q);
+    float pow2q = pow2i_f32(qi);
+    float em1 = std::fmaf(y, pow2q, pow2q - 1.0f);
+    float z = tanh_rational32(em1);
+    return std::copysignf(z, x);
 }
 
 inline __m256 highway_tanh_f32x8(__m256 x) {
     const __m256 sign_mask = _mm256_set1_ps(-0.0f);
-    __m256 ax = _mm256_andnot_ps(sign_mask, x);
-    __m256 e2 = highway_exp_f32x8(_mm256_add_ps(ax, ax));
-    __m256 em1 = _mm256_sub_ps(e2, _mm256_set1_ps(1.0f));
-    __m256 t = tanh_rational_f32x8(em1);
-    __m256 sat = _mm256_cmp_ps(ax, _mm256_set1_ps(9.5f), _CMP_GE_OQ);
-    __m256 mag = _mm256_blendv_ps(t, _mm256_set1_ps(1.0f), sat);
-    __m256 sign = _mm256_and_ps(x, sign_mask);
-    __m256 signed_val = _mm256_or_ps(mag, sign);
-    __m256 x2 = _mm256_mul_ps(x, x);
-    __m256 p = _mm256_fmadd_ps(x2, _mm256_set1_ps(0.13333334f), _mm256_set1_ps(-0.33333334f));
-    __m256 small = _mm256_fmadd_ps(x, _mm256_mul_ps(x2, p), x);
-    __m256 is_small = _mm256_cmp_ps(ax, _mm256_set1_ps(0.0625f), _CMP_LT_OQ);
-    __m256 res = _mm256_blendv_ps(signed_val, small, is_small);
-    return _mm256_blendv_ps(res, x, _mm256_cmp_ps(x, x, _CMP_UNORD_Q));
+    const __m256 sign = _mm256_and_ps(x, sign_mask);
+    const __m256 ax = _mm256_andnot_ps(sign_mask, x);
+    const __m256 xc = _mm256_min_ps(ax, _mm256_set1_ps(9.5f));
+    const __m256 t = _mm256_add_ps(xc, xc);
+    const __m256 magic_f = _mm256_set1_ps(MAGIC_F32);
+    const __m256 q_magic = _mm256_fmadd_ps(t, _mm256_set1_ps(INV_LN2), magic_f);
+    const __m256 q = _mm256_sub_ps(q_magic, magic_f);
+    const __m256i qi = _mm256_sub_epi32(_mm256_castps_si256(q_magic), _mm256_set1_epi32(MAGIC_I32));
+    const __m256 pow2q = pow2i_f32x8(qi);
+    const __m256 r = cw_reduce_fma_f32x8(t, q);
+    const __m256 r2 = _mm256_mul_ps(r, r);
+    const __m256 r4 = _mm256_mul_ps(r2, r2);
+    const __m256 q0 = _mm256_fmadd_ps(r, _mm256_set1_ps(EXP_C1), _mm256_set1_ps(EXP_C0));
+    const __m256 q1 = _mm256_fmadd_ps(r, _mm256_set1_ps(EXP_C3), _mm256_set1_ps(EXP_C2));
+    const __m256 q2 = _mm256_fmadd_ps(r, _mm256_set1_ps(EXP_C5), _mm256_set1_ps(EXP_C4));
+    const __m256 p = _mm256_fmadd_ps(r4, q2, _mm256_fmadd_ps(r2, q1, q0));
+    const __m256 y = _mm256_fmadd_ps(r2, p, r);
+    const __m256 em1 = _mm256_fmadd_ps(y, pow2q, _mm256_sub_ps(pow2q, _mm256_set1_ps(1.0f)));
+    __m256 z = tanh_rational_f32x8(em1);
+    z = _mm256_blendv_ps(z, x, _mm256_cmp_ps(x, x, _CMP_UNORD_Q));
+    return _mm256_or_ps(z, sign);
 }
 
 inline float hmax_f32x8(__m256 v) {
